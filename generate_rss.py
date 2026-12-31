@@ -1,9 +1,11 @@
 import json
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 QUERIES = [
     "Portugal",
@@ -31,13 +33,59 @@ def fetch_events(query: str) -> list[dict]:
     return data.get("entries", [])
 
 
-def parse_iso(dt_str: str | None) -> datetime:
+DEFAULT_TZ = "Europe/Lisbon"
+FAR_FUTURE = datetime.max.replace(tzinfo=timezone.utc)
+
+
+def parse_iso(dt_str: str | None) -> datetime | None:
     if not dt_str:
-        return datetime.now(timezone.utc)
+        return None
     try:
         return datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
     except ValueError:
-        return datetime.now(timezone.utc)
+        return None
+
+
+def event_tz(ev: dict) -> ZoneInfo:
+    try:
+        return ZoneInfo(ev.get("timezone") or DEFAULT_TZ)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo(DEFAULT_TZ)
+
+
+def local_iso(dt: datetime, tz: ZoneInfo) -> str:
+    # Hora local do evento com offset explícito (ex.: 2027-07-01T18:00:00+01:00)
+    return dt.astimezone(tz).isoformat(timespec="seconds")
+
+
+def build_description(ev: dict) -> str:
+    tz = event_tz(ev)
+    start = parse_iso(ev.get("start_at"))
+    end = parse_iso(ev.get("end_at"))
+    geo = ev.get("geo_address_info") or {}
+    localized = (geo.get("localized") or {}).get("pt-PT") or {}
+
+    if ev.get("location_type") == "online":
+        city = "Online"
+    else:
+        city = localized.get("city") or geo.get("city") or ""
+    venue = localized.get("address") or geo.get("address") or ""
+    address = localized.get("full_address") or geo.get("full_address") or ""
+
+    parts = []
+    if start:
+        parts.append(f"Início: {local_iso(start, tz)}")
+    if end:
+        parts.append(f"Fim: {local_iso(end, tz)}")
+    if start or end:
+        parts.append(f"Fuso horário: {tz.key}")
+    if city:
+        parts.append(f"Cidade: {city}")
+    if venue:
+        parts.append(f"Local: {venue}")
+    if address and address != venue:
+        parts.append(f"Morada: {address}")
+    return " | ".join(parts)
 
 
 def build_rss(entries_by_id: dict[str, dict]) -> bytes:
@@ -55,7 +103,7 @@ def build_rss(entries_by_id: dict[str, dict]) -> bytes:
     # Ordena do evento mais próximo para o mais distante
     sorted_entries = sorted(
         entries_by_id.values(),
-        key=lambda e: parse_iso(e.get("event", {}).get("start_at")),
+        key=lambda e: parse_iso(e.get("event", {}).get("start_at")) or FAR_FUTURE,
     )
 
     for entry in sorted_entries:
@@ -64,31 +112,21 @@ def build_rss(entries_by_id: dict[str, dict]) -> bytes:
         name = ev.get("name", "Evento sem título")
         slug = ev.get("url", "")
         event_url = f"https://lu.ma/{slug}" if slug and not slug.startswith("http") else (slug or "https://luma.com")
-        start_at = ev.get("start_at")
-        geo = ev.get("geo_address_info") or {}
-        city = geo.get("city_state") or geo.get("city") or ""
-        description_parts = []
-        if start_at:
-            description_parts.append(f"Data: {start_at}")
-        if city:
-            description_parts.append(f"Local: {city}")
-        if entry.get("_queries"):
-            description_parts.append(f"Queries: {', '.join(sorted(entry['_queries']))}")
+        start = parse_iso(ev.get("start_at"))
 
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = name
         ET.SubElement(item, "link").text = event_url
         ET.SubElement(item, "guid", isPermaLink="false").text = api_id or event_url
-        ET.SubElement(item, "description").text = " | ".join(description_parts)
-        ET.SubElement(item, "pubDate").text = format_datetime(parse_iso(start_at))
+        ET.SubElement(item, "description").text = build_description(ev)
+        if start:
+            ET.SubElement(item, "pubDate").text = format_datetime(start)
 
     ET.indent(rss, space="  ")
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
 
 def main() -> None:
-    import urllib.parse  # noqa: F401 (usado em fetch_events)
-
     entries_by_id: dict[str, dict] = {}
     for q in QUERIES:
         try:
@@ -113,5 +151,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    import urllib.parse
     main()
